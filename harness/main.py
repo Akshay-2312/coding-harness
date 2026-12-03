@@ -1,4 +1,4 @@
-"""Coding harness entrypoint (Phase 4)."""
+"""Coding harness entrypoint (Phase 5)."""
 
 from __future__ import annotations
 
@@ -17,8 +17,12 @@ import urllib.request
 MAX_STEPS = 20
 MAX_TOOL_OUTPUT_CHARS = 10_000
 DEFAULT_COMMAND_TIMEOUT = 30.0
+DEFAULT_CONTEXT_LIMIT = 100_000
+MAX_AGENTS_MD_CHARS = 20_000
 AUTO_APPROVE = False
+IN_SUBAGENT = False
 SKILLS: dict[str, dict] = {}
+LLM_CONFIG: dict[str, str] = {}
 
 TOOLS = [
     {
@@ -90,6 +94,23 @@ TOOLS = [
                     }
                 },
                 "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_subagent",
+            "description": "Run a self-contained subtask in a fresh conversation with its own tool loop and return only the final summary.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task": {
+                        "type": "string",
+                        "description": "Complete description of the task for the subagent to perform.",
+                    }
+                },
+                "required": ["task"],
             },
         },
     },
@@ -420,11 +441,57 @@ def use_skill(name: str) -> str:
     return render_skill(skill, "")
 
 
+def load_agents_md(path: str = "AGENTS.md") -> str:
+    """Load optional project instructions from AGENTS.md in the working directory."""
+    if not os.path.isfile(path):
+        return ""
+    try:
+        with open(path, encoding="utf-8-sig", errors="replace") as f:
+            text = f.read(MAX_AGENTS_MD_CHARS + 1)
+    except OSError:
+        return ""
+    if len(text) > MAX_AGENTS_MD_CHARS:
+        text = text[:MAX_AGENTS_MD_CHARS] + "\n[AGENTS.md truncated]"
+    return text.strip()
+
+
+def run_subagent(task: str) -> str:
+    """Run a subtask in an isolated child agent loop without nested subagents."""
+    global IN_SUBAGENT
+    if not isinstance(task, str) or not task.strip():
+        return "Error: task must be a non-empty string."
+    if IN_SUBAGENT:
+        return "Error: subagents cannot spawn subagents."
+
+    base_url = LLM_CONFIG.get("base_url", "")
+    api_key = LLM_CONFIG.get("api_key", "")
+    model = LLM_CONFIG.get("model", "")
+    if not base_url or not model:
+        return "Error: LLM configuration is not initialized."
+
+    sub_tools = [t for t in TOOLS if (t.get("function") or {}).get("name") != "run_subagent"]
+    prev = IN_SUBAGENT
+    IN_SUBAGENT = True
+    try:
+        sub_system = (
+            build_system_prompt(include_subagent=False)
+            + "\n\nYou are a subagent. Complete the task and reply with a concise summary of the result."
+        )
+        sub_messages = [
+            {"role": "system", "content": sub_system},
+            {"role": "user", "content": task},
+        ]
+        return agent_loop(base_url, api_key, model, sub_messages, tools=sub_tools)
+    finally:
+        IN_SUBAGENT = prev
+
+
 TOOL_FUNCTIONS = {
     "read_file": read_file,
     "write_file": write_file,
     "run_command": run_command,
     "use_skill": use_skill,
+    "run_subagent": run_subagent,
 }
 
 
@@ -456,6 +523,8 @@ def execute_tool(name: str, arguments_json: object) -> str:
 
     try:
         result = TOOL_FUNCTIONS[name](**args)
+    except LLMError:
+        raise
     except TypeError as e:
         return f"Error: invalid arguments for {name}: {e}"
     except Exception as e:
@@ -578,8 +647,11 @@ def format_usage(data: dict) -> str | None:
     return f"[tokens: {in_str} in, {out_str} out]"
 
 
-def build_system_prompt(skills: dict[str, dict] | None = None) -> str:
-    """Build the initial system prompt with working directory, OS, and skill summaries."""
+def build_system_prompt(
+    skills: dict[str, dict] | None = None,
+    include_subagent: bool = True,
+) -> str:
+    """Build the initial system prompt with working directory, OS, skills, and AGENTS.md."""
     cwd = os.getcwd()
     os_name = platform.system()
     lines = [
@@ -591,6 +663,10 @@ def build_system_prompt(skills: dict[str, dict] | None = None) -> str:
         "- After writing code, run it or its tests with run_command to verify it works.",
         f"- Commands run in {cwd} on {os_name}. Use commands compatible with that operating system.",
     ]
+    if include_subagent and not IN_SUBAGENT:
+        lines.append(
+            "- Use run_subagent for large searches or self-contained subtasks to keep the main conversation focused."
+        )
     active_skills = SKILLS if skills is None else skills
     if active_skills:
         lines.append("")
@@ -599,8 +675,72 @@ def build_system_prompt(skills: dict[str, dict] | None = None) -> str:
             skill = active_skills[name]
             desc = skill["description"]
             lines.append(f"- {skill['name']}: {desc}" if desc else f"- {skill['name']}")
+    agents_md = load_agents_md()
+    if agents_md:
+        lines.append("")
+        lines.append("Project instructions (from AGENTS.md):")
+        lines.append(agents_md)
     lines.append("Keep answers concise and accurate.")
     return "\n".join(lines)
+
+
+def _get_context_limit() -> int:
+    """Return a positive integer token limit from LLM_CONTEXT_LIMIT."""
+    raw = os.environ.get("LLM_CONTEXT_LIMIT", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_CONTEXT_LIMIT
+
+
+def estimate_tokens(messages: list[dict]) -> int:
+    """Roughly estimate token count as JSON length divided by 4."""
+    return len(json.dumps(messages, ensure_ascii=False)) // 4
+
+
+def compact_messages(base_url: str, api_key: str, model: str, messages: list[dict]) -> bool:
+    """Summarize messages[1:] via a tool-free LLM request and rebuild messages in place."""
+    if len(messages) <= 1:
+        return False
+
+    older = messages[1:]
+    compaction_messages = [
+        {
+            "role": "system",
+            "content": (
+                "Summarize the following conversation concisely. "
+                "Keep all important facts, decisions, file names, and outcomes."
+            ),
+        },
+        {
+            "role": "user",
+            "content": json.dumps(older, ensure_ascii=False),
+        },
+    ]
+
+    try:
+        data = call_llm(base_url, api_key, model, compaction_messages, tools=None)
+        usage_line = format_usage(data)
+        if usage_line:
+            print(usage_line, file=sys.stderr)
+        summary = extract_reply(data).strip()
+    except LLMError as e:
+        print(f"Warning: compaction failed ({e}); keeping existing history.", file=sys.stderr)
+        return False
+
+    if not summary:
+        return False
+
+    messages[:] = [
+        messages[0],
+        {"role": "user", "content": f"Summary of the earlier conversation:\n{summary}"},
+        {"role": "assistant", "content": "Understood."},
+    ]
+    return True
 
 
 def agent_loop(
@@ -674,12 +814,21 @@ def handle_input(
             print("Conversation cleared.")
             return False
         if cmd_lower == "/help":
-            print("Commands: /help, /clear, /exit")
+            print("Commands: /help, /clear, /tokens, /compact, /exit")
             if SKILLS:
                 print("Skills:")
                 for name in sorted(SKILLS):
                     desc = SKILLS[name]["description"]
                     print(f"  /{name} - {desc}" if desc else f"  /{name}")
+            return False
+        if cmd_lower == "/tokens":
+            print(f"Estimated tokens: ~{estimate_tokens(messages)} / {_get_context_limit()}")
+            return False
+        if cmd_lower == "/compact":
+            if compact_messages(base_url, api_key, model, messages):
+                print("Conversation compacted.")
+            else:
+                print("Nothing to compact.")
             return False
         skill = _find_skill(cmd[1:])
         if skill is not None:
@@ -688,7 +837,10 @@ def handle_input(
             print(f"Unknown command: {cmd}")
             return False
 
-    messages.append({"role": "user", "content": line})
+    new_user_msg = {"role": "user", "content": line}
+    if len(messages) > 1 and estimate_tokens(messages + [new_user_msg]) > _get_context_limit():
+        compact_messages(base_url, api_key, model, messages)
+    messages.append(new_user_msg)
     reply = agent_loop(base_url, api_key, model, messages)
     print(reply)
     return False
@@ -696,7 +848,7 @@ def handle_input(
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for one-shot (-p) and interactive chat modes."""
-    global AUTO_APPROVE
+    global AUTO_APPROVE, IN_SUBAGENT
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             try:
@@ -705,7 +857,9 @@ def main(argv: list[str] | None = None) -> int:
                 pass
 
     AUTO_APPROVE = False
+    IN_SUBAGENT = False
     SKILLS.clear()
+    LLM_CONFIG.clear()
     try:
         args = sys.argv[1:] if argv is None else argv
         prompt, auto_approve = parse_args(args)
@@ -721,6 +875,7 @@ def main(argv: list[str] | None = None) -> int:
         if not base_url or not model:
             raise CLIError("please set LLM_BASE_URL and LLM_MODEL (see .env.example).")
 
+        LLM_CONFIG.update({"base_url": base_url, "api_key": api_key, "model": model})
         SKILLS.update(load_skills())
         messages = [{"role": "system", "content": build_system_prompt()}]
 
@@ -750,7 +905,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     finally:
         AUTO_APPROVE = False
+        IN_SUBAGENT = False
         SKILLS.clear()
+        LLM_CONFIG.clear()
 
 
 if __name__ == "__main__":
