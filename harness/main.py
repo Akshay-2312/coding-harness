@@ -1,17 +1,23 @@
-"""Coding harness entrypoint (Phase 1)."""
+"""Coding harness entrypoint (Phase 3)."""
 
 from __future__ import annotations
 
 import http.client
 import json
+import math
 import os
+import platform
+import signal
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 
-DEFAULT_PROMPT = "Say hello in one short sentence."
+MAX_STEPS = 20
 MAX_TOOL_OUTPUT_CHARS = 10_000
+DEFAULT_COMMAND_TIMEOUT = 30.0
+AUTO_APPROVE = False
 
 TOOLS = [
     {
@@ -30,7 +36,45 @@ TOOLS = [
                 "required": ["path"],
             },
         },
-    }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Create or overwrite a text file with the given content, creating missing parent folders.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to the file, relative to the project folder.",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Complete text content to write to the file.",
+                    },
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_command",
+            "description": "Run a shell command in the current project directory and return exit code, stdout, and stderr.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "Shell command to execute.",
+                    }
+                },
+                "required": ["command"],
+            },
+        },
+    },
 ]
 
 
@@ -64,9 +108,10 @@ def load_dotenv(path: str) -> None:
         os.environ.setdefault(key, value)
 
 
-def parse_args(argv: list[str]) -> str | None:
-    """Parse CLI flags and return the -p prompt string, or None when -p is omitted."""
+def parse_args(argv: list[str]) -> tuple[str | None, bool]:
+    """Parse CLI flags and return (prompt, auto_approve)."""
     prompt: str | None = None
+    auto_approve = False
     i = 0
     while i < len(argv):
         arg = argv[i]
@@ -76,10 +121,11 @@ def parse_args(argv: list[str]) -> str | None:
             prompt = argv[i + 1]
             i += 2
         elif arg == "--yes":
+            auto_approve = True
             i += 1
         else:
             raise CLIError(f"Unknown argument: {arg}")
-    return prompt
+    return prompt, auto_approve
 
 
 def _extract_error_detail(err: urllib.error.HTTPError) -> str:
@@ -113,6 +159,19 @@ def _extract_error_detail(err: urllib.error.HTTPError) -> str:
     return str(getattr(err, "reason", "") or "HTTP error")
 
 
+def ask_permission(question: str) -> bool:
+    """Prompt the user on stderr for y/yes confirmation unless AUTO_APPROVE is enabled."""
+    if AUTO_APPROVE:
+        return True
+    safe_q = question.replace("\x1b", "").replace("\r", " ")
+    print(f"{safe_q} [y/N] ", end="", file=sys.stderr, flush=True)
+    try:
+        answer = input()
+    except (EOFError, OSError, ValueError):
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
 def read_file(path: str) -> str:
     """Read a text file from the working directory, truncating long output."""
     if not isinstance(path, str) or not path.strip():
@@ -127,8 +186,127 @@ def read_file(path: str) -> str:
     return content
 
 
+def write_file(path: str, content: str) -> str:
+    """Create or overwrite a text file after permission confirmation."""
+    if not isinstance(path, str) or not path.strip():
+        return "Error: path must be a non-empty string."
+    if not isinstance(content, str):
+        return "Error: content must be a string."
+    if not ask_permission(f"Allow write_file to {path} ({len(content)} characters)?"):
+        return "Denied: the user did not allow this write."
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(content)
+    except (OSError, ValueError) as e:
+        return f"Error: could not write {path}: {e}"
+    return f"Wrote {len(content)} characters to {path}"
+
+
+def _get_command_timeout() -> float:
+    """Return a validated positive finite timeout in seconds from LLM_COMMAND_TIMEOUT."""
+    raw = os.environ.get("LLM_COMMAND_TIMEOUT", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if math.isfinite(val) and val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_COMMAND_TIMEOUT
+
+
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """Terminate a timed-out or interrupted subprocess and its descendants."""
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _close_pipes_and_reap(proc: subprocess.Popen) -> None:
+    """Close subprocess stdio pipes and reap the child with a bounded wait."""
+    for pipe in (proc.stdout, proc.stderr):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+    try:
+        proc.wait(timeout=5)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+
+def run_command(command: str) -> str:
+    """Execute a shell command in the working directory after permission confirmation."""
+    if not isinstance(command, str) or not command.strip():
+        return "Error: command must be a non-empty string."
+    if not ask_permission(f"Allow run_command: {command} ?"):
+        return "Denied: the user did not allow this command."
+
+    timeout = _get_command_timeout()
+    popen_kwargs: dict = {
+        "shell": True,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+
+    try:
+        proc = subprocess.Popen(command, **popen_kwargs)
+    except (OSError, ValueError) as e:
+        return f"Error: could not run command: {e}"
+
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc)
+        _close_pipes_and_reap(proc)
+        return f"Error: command timed out after {timeout:g} seconds"
+    except KeyboardInterrupt:
+        _kill_process_tree(proc)
+        _close_pipes_and_reap(proc)
+        raise
+    except (OSError, ValueError) as e:
+        _kill_process_tree(proc)
+        _close_pipes_and_reap(proc)
+        return f"Error: could not run command: {e}"
+
+    stdout_text = stdout or ""
+    stderr_text = stderr or ""
+    sep = "\n" if stdout_text and stderr_text and not stdout_text.endswith("\n") else ""
+    return f"exit code: {proc.returncode}\n{stdout_text}{sep}{stderr_text}"
+
+
 TOOL_FUNCTIONS = {
     "read_file": read_file,
+    "write_file": write_file,
+    "run_command": run_command,
 }
 
 
@@ -282,33 +460,33 @@ def format_usage(data: dict) -> str | None:
     return f"[tokens: {in_str} in, {out_str} out]"
 
 
-def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint for single-turn prompt execution."""
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            try:
-                stream.reconfigure(encoding="utf-8", errors="replace")
-            except OSError:
-                pass
+def build_system_prompt() -> str:
+    """Build the initial system prompt with working directory and OS context."""
+    cwd = os.getcwd()
+    os_name = platform.system()
+    return (
+        "You are a helpful coding assistant running in the user's terminal.\n"
+        f"Current working directory: {cwd}\n"
+        f"Operating system: {os_name}\n"
+        "- Use read_file to inspect files before answering or editing.\n"
+        "- To change a file, write its complete new content with write_file.\n"
+        "- After writing code, run it or its tests with run_command to verify it works.\n"
+        f"- Commands run in {cwd} on {os_name}. Use commands compatible with that operating system.\n"
+        "Keep answers concise and accurate."
+    )
 
-    try:
-        args = sys.argv[1:] if argv is None else argv
-        prompt = parse_args(args)
 
-        load_dotenv(".env")
-        load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env"))
-
-        base_url = os.environ.get("LLM_BASE_URL", "").strip()
-        api_key = os.environ.get("LLM_API_KEY", "").strip()
-        model = os.environ.get("LLM_MODEL", "").strip()
-
-        if not base_url or not model:
-            raise CLIError("please set LLM_BASE_URL and LLM_MODEL (see .env.example).")
-
-        user_prompt = DEFAULT_PROMPT if prompt is None else prompt
-        messages = [{"role": "user", "content": user_prompt}]
-
-        data = call_llm(base_url, api_key, model, messages, tools=TOOLS)
+def agent_loop(
+    base_url: str,
+    api_key: str,
+    model: str,
+    messages: list[dict],
+    tools: list[dict] | None = None,
+) -> str:
+    """Run the LLM-tool loop until the model returns text or reaches MAX_STEPS."""
+    active_tools = TOOLS if tools is None else tools
+    for step in range(MAX_STEPS):
+        data = call_llm(base_url, api_key, model, messages, tools=active_tools)
         usage_line = format_usage(data)
         if usage_line:
             print(usage_line, file=sys.stderr)
@@ -316,8 +494,10 @@ def main(argv: list[str] | None = None) -> int:
         message = data["choices"][0]["message"]
         calls = _validate_tool_calls(message.get("tool_calls"))
         if calls:
+            if step == MAX_STEPS - 1:
+                break
             messages.append({
-                "role": message.get("role", "assistant"),
+                "role": message.get("role") or "assistant",
                 "content": message.get("content"),
                 "tool_calls": calls,
             })
@@ -329,16 +509,95 @@ def main(argv: list[str] | None = None) -> int:
                     "tool_call_id": call["id"],
                     "content": result,
                 })
-            data = call_llm(base_url, api_key, model, messages, tools=TOOLS)
-            usage_line = format_usage(data)
-            if usage_line:
-                print(usage_line, file=sys.stderr)
-            msg2 = data["choices"][0]["message"]
-            if msg2.get("content") is None and msg2.get("tool_calls"):
-                raise LLMError("Model requested another tool call, which exceeds Phase 1's single tool round trip.")
+            continue
 
         reply = extract_reply(data)
-        print(reply)
+        messages.append({
+            "role": message.get("role") or "assistant",
+            "content": reply,
+        })
+        return reply
+
+    stop_msg = "Stopped: reached the step limit."
+    messages.append({"role": "assistant", "content": stop_msg})
+    return stop_msg
+
+
+def handle_input(
+    base_url: str,
+    api_key: str,
+    model: str,
+    line: str,
+    messages: list[dict],
+) -> bool:
+    """Handle one user input line or slash command. Return True to exit."""
+    stripped = line.strip()
+    if not stripped:
+        return False
+
+    if stripped.startswith("/"):
+        cmd = stripped.split()[0]
+        cmd_lower = cmd.lower()
+        if cmd_lower == "/exit":
+            return True
+        if cmd_lower == "/clear":
+            del messages[1:]
+            print("Conversation cleared.")
+            return False
+        if cmd_lower == "/help":
+            print("Commands: /help, /clear, /exit")
+            return False
+        print(f"Unknown command: {cmd}")
+        return False
+
+    messages.append({"role": "user", "content": line})
+    reply = agent_loop(base_url, api_key, model, messages)
+    print(reply)
+    return False
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for one-shot (-p) and interactive chat modes."""
+    global AUTO_APPROVE
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+    AUTO_APPROVE = False
+    try:
+        args = sys.argv[1:] if argv is None else argv
+        prompt, auto_approve = parse_args(args)
+        AUTO_APPROVE = auto_approve
+
+        load_dotenv(".env")
+        load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env"))
+
+        base_url = os.environ.get("LLM_BASE_URL", "").strip()
+        api_key = os.environ.get("LLM_API_KEY", "").strip()
+        model = os.environ.get("LLM_MODEL", "").strip()
+
+        if not base_url or not model:
+            raise CLIError("please set LLM_BASE_URL and LLM_MODEL (see .env.example).")
+
+        messages = [{"role": "system", "content": build_system_prompt()}]
+
+        if prompt is not None:
+            if not prompt.strip():
+                raise CLIError("Prompt cannot be empty.")
+            handle_input(base_url, api_key, model, prompt, messages)
+            return 0
+
+        prompt_text = "> " if sys.stdin.isatty() else ""
+        while True:
+            try:
+                line = input(prompt_text)
+            except EOFError:
+                break
+            if handle_input(base_url, api_key, model, line, messages):
+                break
         return 0
     except (CLIError, LLMError) as e:
         print(f"Error: {e}", file=sys.stderr)
@@ -349,6 +608,8 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
+    finally:
+        AUTO_APPROVE = False
 
 
 if __name__ == "__main__":
