@@ -1,4 +1,4 @@
-"""Coding harness entrypoint (Phase 0)."""
+"""Coding harness entrypoint (Phase 1)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,27 @@ import urllib.error
 import urllib.request
 
 DEFAULT_PROMPT = "Say hello in one short sentence."
+MAX_TOOL_OUTPUT_CHARS = 10_000
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a text file from the project and return its contents.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to the file, relative to the project folder.",
+                    }
+                },
+                "required": ["path"],
+            },
+        },
+    }
+]
 
 
 class CLIError(Exception):
@@ -92,13 +113,79 @@ def _extract_error_detail(err: urllib.error.HTTPError) -> str:
     return str(getattr(err, "reason", "") or "HTTP error")
 
 
-def call_llm(base_url: str, api_key: str, model: str, messages: list[dict]) -> dict:
+def read_file(path: str) -> str:
+    """Read a text file from the working directory, truncating long output."""
+    if not isinstance(path, str) or not path.strip():
+        return "Error: path must be a non-empty string."
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            content = f.read(MAX_TOOL_OUTPUT_CHARS + 1)
+    except (OSError, ValueError) as e:
+        return f"Error: could not read {path}: {e}"
+    if len(content) > MAX_TOOL_OUTPUT_CHARS:
+        return content[:MAX_TOOL_OUTPUT_CHARS] + "\n[output truncated]"
+    return content
+
+
+TOOL_FUNCTIONS = {
+    "read_file": read_file,
+}
+
+
+def execute_tool(name: str, arguments_json: object) -> str:
+    """Parse tool arguments, run a registered tool safely, and return a bounded string."""
+    try:
+        preview = arguments_json if isinstance(arguments_json, str) else json.dumps(arguments_json)
+    except TypeError:
+        preview = str(arguments_json)
+    if len(preview) > 200:
+        preview = preview[:200] + "..."
+    print(f"  -> {name}({preview})", file=sys.stderr)
+
+    if name not in TOOL_FUNCTIONS:
+        return f"Error: unknown tool: {name}"
+
+    if isinstance(arguments_json, dict):
+        args = arguments_json
+    elif isinstance(arguments_json, str):
+        try:
+            args = json.loads(arguments_json) if arguments_json.strip() else {}
+        except json.JSONDecodeError as e:
+            return f"Error: invalid JSON arguments for {name}: {e}"
+    else:
+        return f"Error: invalid JSON arguments for {name}: expected string."
+
+    if not isinstance(args, dict):
+        return f"Error: tool arguments for {name} must be a JSON object."
+
+    try:
+        result = TOOL_FUNCTIONS[name](**args)
+    except TypeError as e:
+        return f"Error: invalid arguments for {name}: {e}"
+    except Exception as e:
+        return f"Error: tool {name} failed: {e}"
+
+    result_str = str(result)
+    if len(result_str) > MAX_TOOL_OUTPUT_CHARS and not result_str.endswith("\n[output truncated]"):
+        result_str = result_str[:MAX_TOOL_OUTPUT_CHARS] + "\n[output truncated]"
+    return result_str
+
+
+def call_llm(
+    base_url: str,
+    api_key: str,
+    model: str,
+    messages: list[dict],
+    tools: list[dict] | None = None,
+) -> dict:
     """Send a Chat Completions POST request and return the parsed JSON dict."""
     url = base_url.rstrip("/") + "/chat/completions"
-    body = {
+    body: dict = {
         "model": model,
         "messages": messages,
     }
+    if tools:
+        body["tools"] = tools
     payload = json.dumps(body).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
@@ -145,6 +232,32 @@ def call_llm(base_url: str, api_key: str, model: str, messages: list[dict]) -> d
         raise LLMError("Malformed API response: missing choices[0].message.")
 
     return data
+
+
+def _validate_tool_calls(raw_tool_calls: object) -> list[dict]:
+    """Validate tool_calls entries while preserving provider metadata such as extra_content."""
+    if raw_tool_calls is None:
+        return []
+    if not isinstance(raw_tool_calls, list):
+        raise LLMError("Malformed API response: tool_calls must be a list.")
+
+    validated: list[dict] = []
+    for call in raw_tool_calls:
+        if not isinstance(call, dict):
+            raise LLMError("Malformed API response: invalid tool_calls entry.")
+        call_id = call.get("id")
+        fn = call.get("function")
+        if not isinstance(call_id, str) or not call_id or not isinstance(fn, dict):
+            raise LLMError("Malformed API response: invalid tool_calls entry.")
+        fn_name = fn.get("name")
+        if not isinstance(fn_name, str) or not fn_name:
+            raise LLMError("Malformed API response: invalid tool_calls entry.")
+        if not isinstance(fn.get("arguments"), str):
+            fn_copy = dict(fn)
+            fn_copy["arguments"] = json.dumps(fn.get("arguments", {}))
+            call = {**call, "function": fn_copy}
+        validated.append(call)
+    return validated
 
 
 def extract_reply(data: dict) -> str:
@@ -194,12 +307,38 @@ def main(argv: list[str] | None = None) -> int:
 
         user_prompt = DEFAULT_PROMPT if prompt is None else prompt
         messages = [{"role": "user", "content": user_prompt}]
-        data = call_llm(base_url, api_key, model, messages)
-        reply = extract_reply(data)
-        print(reply)
+
+        data = call_llm(base_url, api_key, model, messages, tools=TOOLS)
         usage_line = format_usage(data)
         if usage_line:
             print(usage_line, file=sys.stderr)
+
+        message = data["choices"][0]["message"]
+        calls = _validate_tool_calls(message.get("tool_calls"))
+        if calls:
+            messages.append({
+                "role": message.get("role", "assistant"),
+                "content": message.get("content"),
+                "tool_calls": calls,
+            })
+            for call in calls:
+                fn = call["function"]
+                result = execute_tool(fn["name"], fn.get("arguments", "{}"))
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call["id"],
+                    "content": result,
+                })
+            data = call_llm(base_url, api_key, model, messages, tools=TOOLS)
+            usage_line = format_usage(data)
+            if usage_line:
+                print(usage_line, file=sys.stderr)
+            msg2 = data["choices"][0]["message"]
+            if msg2.get("content") is None and msg2.get("tool_calls"):
+                raise LLMError("Model requested another tool call, which exceeds Phase 1's single tool round trip.")
+
+        reply = extract_reply(data)
+        print(reply)
         return 0
     except (CLIError, LLMError) as e:
         print(f"Error: {e}", file=sys.stderr)
