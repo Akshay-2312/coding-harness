@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import importlib.util
 import json
 import math
 import os
@@ -13,6 +14,27 @@ import sys
 import time
 import urllib.error
 import urllib.request
+
+
+def _import_ui():
+    """Load sibling ui module whether executed as script or imported as package."""
+    if __package__:
+        from . import ui as mod  # type: ignore[no-redef]
+        return mod
+    try:
+        import ui as mod  # type: ignore[import-not-found]
+        return mod
+    except ImportError:
+        ui_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui.py")
+        spec = importlib.util.spec_from_file_location("harness_ui", ui_path)
+        if spec is None or spec.loader is None:
+            raise
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+
+ui = _import_ui()
 
 MAX_STEPS = 20
 MAX_TOOL_OUTPUT_CHARS = 10_000
@@ -203,7 +225,7 @@ def ask_permission(question: str) -> bool:
     if AUTO_APPROVE:
         return True
     safe_q = question.replace("\x1b", "").replace("\r", " ")
-    print(f"{safe_q} [y/N] ", end="", file=sys.stderr, flush=True)
+    ui.render_permission_prompt(safe_q)
     try:
         answer = input()
     except (EOFError, OSError, ValueError):
@@ -503,7 +525,7 @@ def execute_tool(name: str, arguments_json: object) -> str:
         preview = str(arguments_json)
     if len(preview) > 200:
         preview = preview[:200] + "..."
-    print(f"  -> {name}({preview})", file=sys.stderr)
+    ui.render_tool_call(name, preview)
 
     if name not in TOOL_FUNCTIONS:
         return f"Error: unknown tool: {name}"
@@ -723,13 +745,14 @@ def compact_messages(base_url: str, api_key: str, model: str, messages: list[dic
     ]
 
     try:
-        data = call_llm(base_url, api_key, model, compaction_messages, tools=None)
+        with ui.thinking_status("Compacting history..."):
+            data = call_llm(base_url, api_key, model, compaction_messages, tools=None)
         usage_line = format_usage(data)
         if usage_line:
-            print(usage_line, file=sys.stderr)
+            ui.render_usage(usage_line)
         summary = extract_reply(data).strip()
     except LLMError as e:
-        print(f"Warning: compaction failed ({e}); keeping existing history.", file=sys.stderr)
+        ui.render_warning(f"Warning: compaction failed ({e}); keeping existing history.")
         return False
 
     if not summary:
@@ -753,10 +776,11 @@ def agent_loop(
     """Run the LLM-tool loop until the model returns text or reaches MAX_STEPS."""
     active_tools = TOOLS if tools is None else tools
     for step in range(MAX_STEPS):
-        data = call_llm(base_url, api_key, model, messages, tools=active_tools)
+        with ui.thinking_status():
+            data = call_llm(base_url, api_key, model, messages, tools=active_tools)
         usage_line = format_usage(data)
         if usage_line:
-            print(usage_line, file=sys.stderr)
+            ui.render_usage(usage_line)
 
         message = data["choices"][0]["message"]
         calls = _validate_tool_calls(message.get("tool_calls"))
@@ -811,30 +835,31 @@ def handle_input(
             return True
         if cmd_lower == "/clear":
             del messages[1:]
-            print("Conversation cleared.")
+            ui.render_info("Conversation cleared.")
             return False
         if cmd_lower == "/help":
-            print("Commands: /help, /clear, /tokens, /compact, /exit")
+            help_lines = ["Commands: /help, /clear, /tokens, /compact, /exit"]
             if SKILLS:
-                print("Skills:")
+                help_lines.append("Skills:")
                 for name in sorted(SKILLS):
                     desc = SKILLS[name]["description"]
-                    print(f"  /{name} - {desc}" if desc else f"  /{name}")
+                    help_lines.append(f"  /{name} - {desc}" if desc else f"  /{name}")
+            ui.render_info("\n".join(help_lines))
             return False
         if cmd_lower == "/tokens":
-            print(f"Estimated tokens: ~{estimate_tokens(messages)} / {_get_context_limit()}")
+            ui.render_info(f"Estimated tokens: ~{estimate_tokens(messages)} / {_get_context_limit()}")
             return False
         if cmd_lower == "/compact":
             if compact_messages(base_url, api_key, model, messages):
-                print("Conversation compacted.")
+                ui.render_info("Conversation compacted.")
             else:
-                print("Nothing to compact.")
+                ui.render_info("Nothing to compact.")
             return False
         skill = _find_skill(cmd[1:])
         if skill is not None:
             line = render_skill(skill, rest)
         else:
-            print(f"Unknown command: {cmd}")
+            ui.render_info(f"Unknown command: {cmd}")
             return False
 
     new_user_msg = {"role": "user", "content": line}
@@ -842,7 +867,7 @@ def handle_input(
         compact_messages(base_url, api_key, model, messages)
     messages.append(new_user_msg)
     reply = agent_loop(base_url, api_key, model, messages)
-    print(reply)
+    ui.render_reply(reply)
     return False
 
 
@@ -860,6 +885,7 @@ def main(argv: list[str] | None = None) -> int:
     IN_SUBAGENT = False
     SKILLS.clear()
     LLM_CONFIG.clear()
+    ui.set_rich_mode(False)
     try:
         args = sys.argv[1:] if argv is None else argv
         prompt, auto_approve = parse_args(args)
@@ -867,6 +893,8 @@ def main(argv: list[str] | None = None) -> int:
 
         load_dotenv(".env")
         load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env"))
+
+        ui.set_rich_mode(prompt is None)
 
         base_url = os.environ.get("LLM_BASE_URL", "").strip()
         api_key = os.environ.get("LLM_API_KEY", "").strip()
@@ -885,29 +913,41 @@ def main(argv: list[str] | None = None) -> int:
             handle_input(base_url, api_key, model, prompt, messages)
             return 0
 
-        prompt_text = "> " if sys.stdin.isatty() else ""
+        ui.render_welcome_banner(
+            model=model,
+            base_url=base_url,
+            cwd=os.getcwd(),
+            skills=SKILLS,
+            has_agents_md=bool(load_agents_md()),
+            auto_approve=AUTO_APPROVE,
+        )
         while True:
             try:
-                line = input(prompt_text)
+                line = ui.prompt_user_input(
+                    estimate_tokens(messages),
+                    _get_context_limit(),
+                    AUTO_APPROVE,
+                )
             except EOFError:
                 break
             if handle_input(base_url, api_key, model, line, messages):
                 break
         return 0
     except (CLIError, LLMError) as e:
-        print(f"Error: {e}", file=sys.stderr)
+        ui.render_error(str(e))
         return 1
     except KeyboardInterrupt:
-        print("Error: interrupted.", file=sys.stderr)
+        ui.render_error("interrupted.")
         return 130
     except Exception as e:
-        print(f"Error: {e}", file=sys.stderr)
+        ui.render_error(str(e))
         return 1
     finally:
         AUTO_APPROVE = False
         IN_SUBAGENT = False
         SKILLS.clear()
         LLM_CONFIG.clear()
+        ui.set_rich_mode(False)
 
 
 if __name__ == "__main__":
