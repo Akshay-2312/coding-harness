@@ -1,4 +1,4 @@
-"""Coding harness entrypoint (Phase 3)."""
+"""Coding harness entrypoint (Phase 4)."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ MAX_STEPS = 20
 MAX_TOOL_OUTPUT_CHARS = 10_000
 DEFAULT_COMMAND_TIMEOUT = 30.0
 AUTO_APPROVE = False
+SKILLS: dict[str, dict] = {}
 
 TOOLS = [
     {
@@ -72,6 +73,23 @@ TOOLS = [
                     }
                 },
                 "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "use_skill",
+            "description": "Load the full instructions and folder path for a named skill.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Name of the skill to load.",
+                    }
+                },
+                "required": ["name"],
             },
         },
     },
@@ -303,10 +321,110 @@ def run_command(command: str) -> str:
     return f"exit code: {proc.returncode}\n{stdout_text}{sep}{stderr_text}"
 
 
+def split_frontmatter(text: str) -> tuple[dict[str, str], str]:
+    """Split optional YAML-like --- frontmatter header from Markdown instructions."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    if not lines or lines[0].strip() != "---":
+        return {}, normalized
+
+    end = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end = idx
+            break
+    if end is None:
+        return {}, normalized
+
+    header: dict[str, str] = {}
+    for line in lines[1:end]:
+        if ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        key = key.strip().lower()
+        if not key:
+            continue
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            val = val[1:-1]
+        header[key] = val
+
+    body = "\n".join(lines[end + 1:]).lstrip("\n")
+    return header, body
+
+
+def load_skills(skills_dir: str = "skills") -> dict[str, dict]:
+    """Discover skills/*/SKILL.md in the working directory."""
+    if not os.path.isdir(skills_dir):
+        return {}
+    try:
+        entries = sorted(os.listdir(skills_dir))
+    except OSError:
+        return {}
+
+    skills: dict[str, dict] = {}
+    base = skills_dir.replace("\\", "/").rstrip("/")
+    for entry in entries:
+        skill_md = os.path.join(skills_dir, entry, "SKILL.md")
+        if not os.path.isfile(skill_md):
+            continue
+        try:
+            with open(skill_md, encoding="utf-8-sig", errors="replace") as f:
+                raw = f.read()
+        except OSError:
+            continue
+
+        header, instructions = split_frontmatter(raw)
+        name = header.get("name", "").strip() or entry
+        description = header.get("description", "").strip()
+        folder = f"{base}/{entry}" if base else entry
+        skills[name] = {
+            "name": name,
+            "description": description,
+            "instructions": instructions,
+            "folder": folder,
+        }
+    return skills
+
+
+def _find_skill(name: str) -> dict | None:
+    """Resolve a skill by exact name first, then case-insensitive fallback."""
+    if name in SKILLS:
+        return SKILLS[name]
+    lower_name = name.lower()
+    for key, skill in SKILLS.items():
+        if key.lower() == lower_name:
+            return skill
+    return None
+
+
+def render_skill(skill: dict, arguments: str = "") -> str:
+    """Render skill instructions with folder path and $ARGUMENTS substitution."""
+    text = skill["instructions"]
+    args = arguments.strip()
+    if "$ARGUMENTS" in text:
+        text = text.replace("$ARGUMENTS", args)
+    elif args:
+        text = f"{text}\n\nARGUMENTS: {args}"
+    return f"Skill folder: {skill['folder']}\n\n{text}"
+
+
+def use_skill(name: str) -> str:
+    """Load the full instructions and folder path for a named skill."""
+    if not isinstance(name, str) or not name.strip():
+        return "Error: name must be a non-empty string."
+    skill = _find_skill(name.strip())
+    if skill is None:
+        available = ", ".join(sorted(SKILLS)) or "(none)"
+        return f"Error: unknown skill '{name}'. Available skills: {available}"
+    return render_skill(skill, "")
+
+
 TOOL_FUNCTIONS = {
     "read_file": read_file,
     "write_file": write_file,
     "run_command": run_command,
+    "use_skill": use_skill,
 }
 
 
@@ -460,20 +578,29 @@ def format_usage(data: dict) -> str | None:
     return f"[tokens: {in_str} in, {out_str} out]"
 
 
-def build_system_prompt() -> str:
-    """Build the initial system prompt with working directory and OS context."""
+def build_system_prompt(skills: dict[str, dict] | None = None) -> str:
+    """Build the initial system prompt with working directory, OS, and skill summaries."""
     cwd = os.getcwd()
     os_name = platform.system()
-    return (
-        "You are a helpful coding assistant running in the user's terminal.\n"
-        f"Current working directory: {cwd}\n"
-        f"Operating system: {os_name}\n"
-        "- Use read_file to inspect files before answering or editing.\n"
-        "- To change a file, write its complete new content with write_file.\n"
-        "- After writing code, run it or its tests with run_command to verify it works.\n"
-        f"- Commands run in {cwd} on {os_name}. Use commands compatible with that operating system.\n"
-        "Keep answers concise and accurate."
-    )
+    lines = [
+        "You are a helpful coding assistant running in the user's terminal.",
+        f"Current working directory: {cwd}",
+        f"Operating system: {os_name}",
+        "- Use read_file to inspect files before answering or editing.",
+        "- To change a file, write its complete new content with write_file.",
+        "- After writing code, run it or its tests with run_command to verify it works.",
+        f"- Commands run in {cwd} on {os_name}. Use commands compatible with that operating system.",
+    ]
+    active_skills = SKILLS if skills is None else skills
+    if active_skills:
+        lines.append("")
+        lines.append("Available skills (use the use_skill tool to load full instructions when relevant):")
+        for name in sorted(active_skills):
+            skill = active_skills[name]
+            desc = skill["description"]
+            lines.append(f"- {skill['name']}: {desc}" if desc else f"- {skill['name']}")
+    lines.append("Keep answers concise and accurate.")
+    return "\n".join(lines)
 
 
 def agent_loop(
@@ -536,7 +663,9 @@ def handle_input(
         return False
 
     if stripped.startswith("/"):
-        cmd = stripped.split()[0]
+        parts = stripped.split(None, 1)
+        cmd = parts[0]
+        rest = parts[1].strip() if len(parts) > 1 else ""
         cmd_lower = cmd.lower()
         if cmd_lower == "/exit":
             return True
@@ -546,9 +675,18 @@ def handle_input(
             return False
         if cmd_lower == "/help":
             print("Commands: /help, /clear, /exit")
+            if SKILLS:
+                print("Skills:")
+                for name in sorted(SKILLS):
+                    desc = SKILLS[name]["description"]
+                    print(f"  /{name} - {desc}" if desc else f"  /{name}")
             return False
-        print(f"Unknown command: {cmd}")
-        return False
+        skill = _find_skill(cmd[1:])
+        if skill is not None:
+            line = render_skill(skill, rest)
+        else:
+            print(f"Unknown command: {cmd}")
+            return False
 
     messages.append({"role": "user", "content": line})
     reply = agent_loop(base_url, api_key, model, messages)
@@ -567,6 +705,7 @@ def main(argv: list[str] | None = None) -> int:
                 pass
 
     AUTO_APPROVE = False
+    SKILLS.clear()
     try:
         args = sys.argv[1:] if argv is None else argv
         prompt, auto_approve = parse_args(args)
@@ -582,6 +721,7 @@ def main(argv: list[str] | None = None) -> int:
         if not base_url or not model:
             raise CLIError("please set LLM_BASE_URL and LLM_MODEL (see .env.example).")
 
+        SKILLS.update(load_skills())
         messages = [{"role": "system", "content": build_system_prompt()}]
 
         if prompt is not None:
@@ -610,6 +750,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     finally:
         AUTO_APPROVE = False
+        SKILLS.clear()
 
 
 if __name__ == "__main__":
