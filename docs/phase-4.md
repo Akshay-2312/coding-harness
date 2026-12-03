@@ -157,7 +157,9 @@ skills that do exist.
 
 ### Task 5: Write your own skill
 
-Create at least one useful skill of your own. You will show it in your evaluation.
+Create at least one useful skill of your own, in the `skills/` folder of the project you will use
+for your demo (for example `~/playground/skills/`). Also keep a copy in your repository, for example
+in `my-skills/`, so the evaluators can read it. You will show it in your evaluation.
 
 ### Pseudocode
 

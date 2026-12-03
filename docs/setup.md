@@ -6,7 +6,7 @@ This page takes about 15 minutes. Do it before anything else.
 
 | Tool | Why you need it | How to check |
 |---|---|---|
-| Python 3.8 or newer | The test runner is written in Python. You need it even if you code in JavaScript. | `python --version` (Windows: `py --version`) |
+| Python 3.8 or newer | The test runner is written in Python. You need it even if you code in JavaScript. | `python --version`. If that fails, try `python3 --version` (macOS, Linux) or `py --version` (Windows). |
 | Node.js 18 or newer | Only if you write your harness in JavaScript | `node --version` |
 | A terminal and a code editor | VS Code works well | |
 | Git (optional) | To download this repository and save your work | `git --version` |
@@ -108,7 +108,8 @@ If you use JavaScript, change `harness.json` to:
 { "command": ["node", "harness/index.js"] }
 ```
 
-On Windows, you may need `"py"` instead of `"python"`.
+If `python` is not found on your computer, use `"python3"` (macOS, Linux) or `"py"` (Windows) in
+`harness.json`, and use the same word wherever this guide says `python`.
 
 Now run it:
 

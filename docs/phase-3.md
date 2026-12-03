@@ -190,8 +190,17 @@ function truncate(text, limit):
 
 - Folders: `fs.mkdirSync(path.dirname(p), { recursive: true })`.
 - Commands: `child_process.exec(command, { timeout: ms, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => { ... })`.
-  Wrap it in a `Promise` so you can `await` it. When the command fails, `err.code` is the exit code;
-  when it was stopped by the timeout, `err.killed` is `true`.
+  Wrap it in a `Promise` so you can `await` it. When the command fails, `err.code` is usually the
+  exit code; when it was stopped by the timeout, `err.killed` is `true`. Be careful: `err.code` can
+  also be `null` (the command was stopped) or a text code such as `ERR_CHILD_PROCESS_STDIO_MAXBUFFER`
+  (the output was too long), so don't assume it is always a number.
+- `exec` is fine for the tests, but it has two weak points. On a timeout it stops only the shell,
+  so programs started by the command can keep running in the background. And it leaves the
+  command's input open, so a command that waits for input hangs until the timeout. A sturdier
+  version uses `spawn(command, { shell: true, detached: true, stdio: ["ignore", "pipe", "pipe"] })`,
+  collects the `data` events of `child.stdout` and `child.stderr` yourself, and on timeout stops the
+  whole group with `process.kill(-child.pid, "SIGKILL")` (macOS and Linux; on Windows use
+  `child.kill()`). Start with `exec`, and improve it if you have time.
 - Permission questions: use the same `readLine()` function as in chat mode (Phase 2). A second
   `readline` interface will lose lines.
 

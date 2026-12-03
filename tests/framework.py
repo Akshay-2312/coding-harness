@@ -121,7 +121,7 @@ class Ctx:
         except FileNotFoundError as e:
             raise CheckFailed(
                 "Could not start your harness: %s\n"
-                "      Check the \"command\" in harness.json (is the program name right? On Windows try \"py\" or \"python\")." % e)
+                "      Check the \"command\" in harness.json (is the program name right? Try \"python3\" on macOS/Linux or \"py\" on Windows)." % e)
         self.elapsed = time.time() - start
         return self
 

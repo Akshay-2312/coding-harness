@@ -162,6 +162,7 @@ MAX_STEPS = 20
 function agent_loop(messages):
     repeat MAX_STEPS times:
         message = call_llm(messages, TOOLS)
+        print the token counts of this request to stderr (from Phase 0)
         add {role, content, tool_calls} of message to messages
         if message has no tool_calls:
             return message.content

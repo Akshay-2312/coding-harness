@@ -106,7 +106,9 @@ Rules for all tools:
 - If a tool fails (the file doesn't exist, an argument is missing, and so on), it returns a result
   that contains the word `Error` and the reason. It must not crash your program.
 - If the model asks for a tool that doesn't exist, return an error result in the same way.
-- Long results are cut to about 10,000 characters, with a note saying they were cut.
+- Long results are cut to about 10,000 characters, with a note saying they were cut. The tests
+  check this for `run_command`. It is a good idea for every tool, because a large file read with
+  `read_file` fills the context window just as quickly.
 - The agent loop stops after a fixed number of steps, around 20. The tests fail if your program
   sends more than 50 requests for one task.
 

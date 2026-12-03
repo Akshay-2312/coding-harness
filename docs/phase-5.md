@@ -122,13 +122,18 @@ after:   [system, user: "Summary of the earlier conversation: ...", assistant: "
    over the limit:
    - Send a separate request to the model, asking it to summarise every message between the system
      message and the newest user message. For example: "Summarise this conversation. Keep the
-     important facts, decisions and file names."
+     important facts, decisions and file names." Put the old messages into that request as plain
+     text (for example as JSON inside one user message), and send it without `tools`, so the model
+     answers with text instead of calling a tool.
    - Rebuild the history as shown above: the system message, the summary, a short assistant reply,
      and the newest user message.
 4. Never separate an assistant message with `tool_calls` from the tool messages that answer it.
    If you only ever cut the history just before a user message, this cannot happen.
 5. Optional: add a `/tokens` command that shows the current estimate, and a `/compact` command
-   that compacts the history straight away.
+   that compacts the history straight away. Add any new commands to the `/help` list too.
+6. Optional: the check above only runs when the user sends a message. During one long task, the
+   agent loop can make the history grow far past the limit. For a stronger version, also check the
+   estimate inside the agent loop, after each round of tool results.
 
 ### Be ready to explain
 

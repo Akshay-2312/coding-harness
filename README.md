@@ -81,7 +81,9 @@ python harness/main.py                # JavaScript: node harness/index.js
 python tests/run.py 0
 ```
 
-On Windows, use `copy` (or `xcopy /E` for folders) instead of `cp`. If `python` is not found, try `py`.
+If the `python` command is not found, use `python3` (macOS and Linux) or `py` (Windows) instead,
+both in the terminal and in `harness.json`. On Windows, also use `copy` (or `xcopy /E` for folders)
+instead of `cp`.
 
 ## How the tests work
 

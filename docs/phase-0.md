@@ -139,7 +139,9 @@ When the server can't be reached at all (wrong address, no internet), print a cl
 exit with code 1.
 
 - **Python:** catch `urllib.error.URLError`. Also catch `OSError` and `TimeoutError`, to be safe.
-- **JavaScript:** put `await fetch(...)` inside `try { ... } catch (e) { ... }`.
+- **JavaScript:** put `await fetch(...)` inside `try { ... } catch (e) { ... }`. In Node.js,
+  `e.message` is only "fetch failed". The useful detail, such as `ECONNREFUSED` (nothing is
+  listening at that address), is in `e.cause`. Include it in your error message.
 
 ### Task 4: Handle the rate limit (status 429)
 

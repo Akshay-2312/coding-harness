@@ -206,8 +206,8 @@ def _to_message(step):
 if __name__ == "__main__":
     # Handy for manual poking:  python tests/mock_server.py
     m = MockLLM([text("Hello from the mock server!")], repeat_last=True).start()
-    print("Mock LLM running. Use:  LLM_BASE_URL=%s  LLM_MODEL=mock-model  LLM_API_KEY=anything" % m.base_url)
-    print("Press Ctrl+C to stop.")
+    print("Mock LLM running. Use:  LLM_BASE_URL=%s  LLM_MODEL=mock-model  LLM_API_KEY=anything" % m.base_url, flush=True)
+    print("Press Ctrl+C to stop.", flush=True)
     try:
         while True:
             time.sleep(1)
